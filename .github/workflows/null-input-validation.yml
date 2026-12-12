@@ -1,0 +1,40 @@
+name: Null input contribution validation
+on:
+  push:
+    branches: [codex/validate-null-custom-tool-input]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.10'
+      - name: Check docs and generated guides
+        run: |
+          python3 scripts/generate_agent_guides.py --check
+          python3 scripts/check_docs.py
+      - name: Check generated inference policy and architecture ratchet
+        run: |
+          go run ./cmd/geninferencepolicy --check
+          go run ./scripts/arch_ratchet -base 50cb0e5224fc2a26b92a5966eff21cb243c3fcf5
+      - name: Run all Go tests with vetting
+        run: go test -vet=all -count=1 ./...
+      - name: Run focused race tests
+        run: go test -race -count=1 ./internal/translate
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.10'
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          version: v2.15.0
