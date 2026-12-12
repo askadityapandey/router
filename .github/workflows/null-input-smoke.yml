@@ -1,0 +1,129 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Contribution smoke validation
+
+# Pre-merge smoke suite: boots the real router docker compose stack behind a
+# record/replay MITM proxy (smoke/mitmproxy/) and drives it with
+# Claude-Code-shaped fixtures, asserting end-to-end behavior (status,
+# response/usage shape, prompt-cache accounting, decision headers, and OpenAI
+# tool-schema translation) that in-process unit and conformance tests cannot see.
+#
+# The PR job runs in replay-only mode against the cassettes committed under
+# smoke/mitmproxy/cassettes/ — no upstream API keys, safe on fork PRs, fully
+# deterministic. The shared agent_checks selector chooses request-path changes;
+# the workflow itself is unfiltered so new components cannot bypass selection.
+#
+# A separate nightly job (needs ANTHROPIC_API_KEY; OPENAI_API_KEY optional) re-
+# records the cassettes against the real APIs to catch upstream drift (a
+# provider changing a response shape) independent of any code change here. It
+# never runs on a fork.
+on:
+  push:
+    branches: [codex/validate-null-custom-tool-input]
+
+# Force-pushes to a PR shouldn't stack runs; the nightly schedule gets its own
+# group so a manual dispatch never cancels it (and vice versa).
+concurrency:
+  group: smoke-${{ github.event_name == 'schedule' && 'nightly' || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Select smoke validation
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      smoke: ${{ steps.select.outputs.smoke }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Test isolated smoke orchestration without starting Docker
+        run: python3 -m unittest discover -s scripts/smoke -p 'test_*.py' -v
+
+      - name: Select suites using the local agent validation contract
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "smoke=true" >> "$GITHUB_OUTPUT"
+          else
+            SELECTED=$(python3 scripts/agent_checks.py selected smoke --base "$BASE_SHA" --head "$HEAD_SHA")
+            echo "smoke=$SELECTED" >> "$GITHUB_OUTPUT"
+          fi
+
+  smoke:
+    name: Contribution smoke validation (replay-only)
+    needs: changes
+    if: github.event_name != 'schedule' && needs.changes.outputs.smoke == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Set up Docker Compose
+        uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
+        with:
+          version: latest
+
+      - name: Verify loopback ingress without opening runtime egress
+        env:
+          SMOKE_TEST_DOCKER: "1"
+        run: python3 scripts/smoke/test_runner.py ComposeMergeTest.test_replay_ingress_reaches_internal_server_without_default_route
+
+      - name: Start Smoke image build timer
+        run: echo "SMOKE_BUILD_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Build Smoke images with GitHub Actions cache
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: ./docker-bake.smoke.hcl
+          targets: |
+            server
+            mitmproxy
+            seed
+            hmm-stub
+          load: true
+          set: |
+            server.tags=router-server
+            mitmproxy.tags=router-mitmproxy
+            seed.tags=router-seed
+            hmm-stub.tags=router-hmm-stub
+
+      - name: Record Smoke image build time
+        run: echo "SMOKE_BUILD_SECONDS=$(( $(date +%s) - SMOKE_BUILD_STARTED_AT ))" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.10'
+          cache-dependency-path: go.sum
+
+      - name: Run smoke suite
+        env:
+          SMOKE_PROXY_MODE: ${{ github.event.inputs.proxy_mode || 'replay-only' }}
+          # Only present for a manual record/replay-or-record dispatch; unused
+          # (and unnecessary) for the default replay-only path.
+          ANTHROPIC_API_KEY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.proxy_mode != 'replay-only' && secrets.ANTHROPIC_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.proxy_mode != 'replay-only' && secrets.OPENAI_API_KEY || '' }}
+          # Layers the server/mitmproxy Docker builds against the GitHub
+          # Actions cache (type=gha) via smoke/mitmproxy/docker-compose.ci-cache.yml
+          # — the npm build and Go compile are what
+          # actually make a cold build slow; a warm cache turns an ~8-12 minute
+          # build into low single-digit minutes.
+          SMOKE_CI_CACHE: "1"
+          SMOKE_PREBUILT: "1"
+        run: ./scripts/smoke/run.sh
+
