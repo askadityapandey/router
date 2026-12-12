@@ -19,6 +19,7 @@ name: Contribution smoke validation
 on:
   push:
     branches: [codex/validate-null-custom-tool-input]
+    paths: ['internal/**', 'cmd/**', 'go.mod', 'go.sum']
 
 # Force-pushes to a PR shouldn't stack runs; the nightly schedule gets its own
 # group so a manual dispatch never cancels it (and vice versa).
